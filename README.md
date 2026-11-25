@@ -165,3 +165,7 @@ All knobs are env vars, see `.env.example`. The important ones:
   DELTA mode, LIMIT WAIT.
 - `docs/EFFORT.md` — the reasoning-level (effort) guard.
 - `docs/MODELS.md` — per-request model and thinking level.
+
+## License
+
+MIT - see [LICENSE](LICENSE).
