@@ -473,8 +473,91 @@ MAX_TOOL_MARKUP_CHARS = 256 * 1024
 MAX_UPSTREAM_PROMPT_CHARS = int(os.environ.get("GEMINI_MAX_PROMPT_CHARS", "120000"))
 # Total cap on system+conversation, so we don't fly to Gemini with half a
 # megabyte (its context runs out anyway and the answer degrades).
-MAX_TOTAL_UPSTREAM_CHARS = int(os.environ.get("GEMINI_MAX_TOTAL_CHARS", "70000"))
-MAX_CONVERSATION_CHARS = int(os.environ.get("GEMINI_MAX_CONVERSATION_CHARS", "24000"))
+# Caps were 70000 / 24000. A blind cut of the last 24k chars dropped the user's
+# original task whenever the history was resent into a new Gemini chat (lost chat,
+# limit, restart). The conversation is now PACKED instead (_pack_conversation):
+# user messages always kept, fresh tail kept whole, old tool output shortened.
+MAX_TOTAL_UPSTREAM_CHARS = int(os.environ.get("GEMINI_MAX_TOTAL_CHARS", "120000"))
+MAX_CONVERSATION_CHARS = int(os.environ.get("GEMINI_MAX_CONVERSATION_CHARS", "60000"))
+PACK_USER_CHARS = int(os.environ.get("GEMINI_PACK_USER_CHARS", "4000"))
+PACK_OLD_TOOL_CHARS = int(os.environ.get("GEMINI_PACK_OLD_TOOL_CHARS", "400"))
+PACK_OLD_TEXT_CHARS = int(os.environ.get("GEMINI_PACK_OLD_TEXT_CHARS", "1500"))
+PACK_TAIL_SHARE = float(os.environ.get("GEMINI_PACK_TAIL_SHARE", "0.65"))
+
+
+def _clip_block(text, n, label="shortened"):
+    """Keep the head and the end of a block, mark the cut."""
+    if len(text) <= n:
+        return text
+    if n <= 0:
+        return ""
+    h = n * 2 // 3
+    t = n - h
+    return (text[:h].rstrip() + "\n[... %s %d chars ...]\n" % (label, len(text) - h - t)
+            + (text[-t:].lstrip() if t else "")).rstrip() + "\n\n"
+
+
+def _pack_conversation(blocks, cap):
+    """Fit the conversation into `cap` chars WITHOUT losing the task.
+    blocks = [(kind, text)], kind in user/assistant/call/tool, in order.
+    1) every user message is kept (each clipped to PACK_USER_CHARS);
+    2) the newest non-user blocks are kept whole while PACK_TAIL_SHARE of the rest fits;
+    3) older assistant text / calls / tool results are shortened;
+    4) if still too big, the oldest shortened steps are dropped (one marker per gap).
+    Returns (text, packed_flag)."""
+    total = sum(len(t) for _, t in blocks)
+    if total <= cap:
+        return "".join(t for _, t in blocks), False
+    n = len(blocks)
+    out = [None] * n
+    used = 0
+    for i, (k, t) in enumerate(blocks):
+        if k == "user":
+            out[i] = _clip_block(t, PACK_USER_CHARS)
+            used += len(out[i])
+    tail_budget = max(0, int((cap - used) * PACK_TAIL_SHARE))
+    i = n - 1
+    first_tail = True
+    while i >= 0:
+        k, t = blocks[i]
+        if k == "user":
+            i -= 1
+            continue
+        if len(t) <= tail_budget:
+            out[i] = t
+        elif first_tail:
+            out[i] = _clip_block(t, tail_budget)
+        else:
+            break
+        tail_budget -= len(out[i])
+        used += len(out[i])
+        first_tail = False
+        i -= 1
+    old = []
+    for j in range(0, i + 1):
+        if out[j] is not None:
+            continue
+        k, t = blocks[j]
+        lim = PACK_OLD_TOOL_CHARS if k == "tool" else (600 if k == "call" else PACK_OLD_TEXT_CHARS)
+        out[j] = _clip_block(t, lim, "old, shortened")
+        used += len(out[j])
+        old.append(j)
+    dropped = set()
+    for j in old:
+        if used <= cap:
+            break
+        used -= len(out[j])
+        dropped.add(j)
+    parts, gap = [], 0
+    for j in range(n):
+        if j in dropped:
+            gap += 1
+            continue
+        if gap:
+            parts.append("[... old steps skipped: %d ...]\n\n" % gap)
+            gap = 0
+        parts.append(out[j])
+    return "".join(parts), True
 MAX_SYSTEM_CHARS = int(os.environ.get("GEMINI_MAX_SYSTEM_CHARS", "60000"))
 
 
@@ -622,6 +705,16 @@ def _resolve_hallucinated_name(name, allowed_names, args):
                 break
     log.info("parse_tool_call: mapped hallucinated name %r -> %r", name, target)
     return target
+
+
+def _first_user_text(messages) -> str:
+    """The session's original task (first non-empty user message)."""
+    for m in messages or []:
+        if isinstance(m, dict) and m.get("role") == "user":
+            t = _content_to_text(m.get("content")).strip()
+            if t:
+                return t
+    return ""
 
 
 def _trim_messages_tail(messages, tail: int):
@@ -1437,7 +1530,7 @@ def flatten_messages(messages, tools, force_name=None):
         if tools:
             system_prompt += format_tool_definitions(tools, force_name=force_name)
 
-    conversation = ""
+    _blocks = []  # (kind, text) for _pack_conversation
     for msg in messages:
         role = msg.get("role")
         content = _content_to_text(msg.get("content"))
@@ -1445,28 +1538,31 @@ def flatten_messages(messages, tools, force_name=None):
             continue
         if role == "user":
             if content:
-                conversation += "%s\n\n" % content
+                _blocks.append(("user", "%s\n\n" % content))
         elif role == "assistant":
             tool_calls = msg.get("tool_calls") or []
             if tool_calls:
                 for tc in tool_calls:
                     fn = tc.get("function") or {}
-                    conversation += "Assistant: TOOL_CALL: %s\narguments: %s\n\n" % (
-                        fn.get("name", ""), fn.get("arguments", "{}"))
+                    _blocks.append(("call", "Assistant: TOOL_CALL: %s\narguments: %s\n\n" % (
+                        fn.get("name", ""), fn.get("arguments", "{}"))))
             elif content:
-                conversation += "Assistant: %s\n\n" % content
+                _blocks.append(("assistant", "Assistant: %s\n\n" % content))
         elif role == "tool":
             if content:
-                conversation += "[Tool Result]\n%s\n\n" % content
+                _blocks.append(("tool", "[Tool Result]\n%s\n\n" % content))
+    conversation = "".join(t for _, t in _blocks)
 
     # Trim the conversation tail. First the hard conversation limit, then (if
     # still too big) the total cap with priority on tail freshness. Order matters:
     # the fresh tail must NOT be eaten for the old system_prompt, so when the total
     # cap is reached we trim system_prompt, not the conversation.
     if len(conversation) > MAX_CONVERSATION_CHARS:
-        conversation = conversation[-MAX_CONVERSATION_CHARS:]
-        log.info("conversation trimmed to %d chars (was over cap)",
-                 MAX_CONVERSATION_CHARS)
+        # packed, not a blind tail cut (that lost the original task)
+        _was = len(conversation)
+        conversation, _ = _pack_conversation(_blocks, MAX_CONVERSATION_CHARS)
+        log.info("conversation packed %d -> %d chars (cap %d, user msgs kept)",
+                 _was, len(conversation), MAX_CONVERSATION_CHARS)
     if len(system_prompt) > MAX_SYSTEM_CHARS:
         # Tool schemas are at the end of system_prompt — trim from the start (the
         # identity block) so the schemas are guaranteed to stay (else arguments vanish).
@@ -2643,10 +2739,13 @@ async def _chat_completions_inner(request: Request):
             "[BRIDGE: continuation of an already running session in a NEW chat (the old "
             "chat was closed for technical reasons). Everything above is the history of "
             "THIS SAME session: the user's requests, your tool calls and their results; "
-            "the beginning may be cut - that is normal. The user's current request: "
-            "\"%s\". Continue from where you stopped: if a next step is needed - return "
-            "a tool call; if everything is done - give the result. Do not ask for the "
-            "task again.]" % (_last_user_text(messages) or "")[:800])
+            "old long tool results are shortened, all user messages are kept. "
+            "The original task of the session: \"%s\". The user's latest message: "
+            "\"%s\". The latest message may be a side question or a clarification - "
+            "the original task still stands. Continue from where you stopped: if a next "
+            "step is needed - return a tool call; if everything is done - give the "
+            "result. Do not ask for the task again.]"
+            % (_first_user_text(messages)[:1200], (_last_user_text(messages) or "")[:800]))
     if _delta_mode != "DELTA" and not _is_continue:
         _resume = _resume_note
     prompt = _inject(prompt)
